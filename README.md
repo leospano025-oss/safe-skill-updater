@@ -1,5 +1,11 @@
 # safe-skill-updater
 
+![safe-skill-updater: text-only changes stay, updates that bring code roll back for review](assets/cover.jpg)
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-34C759)](LICENSE)
+![Works with Claude Code and Codex](https://img.shields.io/badge/works%20with-Claude%20Code%20%7C%20Codex-0B1220)
+![Python 3.8+, standard library only](https://img.shields.io/badge/python-3.8%2B%20%C2%B7%20no%20dependencies-FFB020)
+
 **Update your AI agent skills without letting unreviewed code in.**
 
 Skills for Claude Code, Codex and other agents run with the agent's full permissions. `npx skills update` installs whatever the author pushed, including new scripts. This skill updates everything, keeps text-only improvements and rolls back any update that brings code, so nothing executable reaches your machine without a review.
