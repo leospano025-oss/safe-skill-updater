@@ -1,5 +1,5 @@
 """Tests for safe_update.py. No network and no npx: the update step is simulated."""
-import os, shutil, sys, tempfile, unittest
+import json, os, shutil, sys, tempfile, unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
@@ -78,11 +78,15 @@ class FullRun(unittest.TestCase):
             "SKILLS_ROOTS": str(self.root),
             "SKILLS_REPORT": str(self.tmp / "report.md"),
             "SKILLS_BACKUPS": str(self.tmp / "backups"),
+            "SKILLS_LOCKS": str(self.tmp / "skill-lock.json"),
         })
+        self.lock = self.tmp / "skill-lock.json"
+        self.old_lock = {"version": 3, "skills": {n: {"commit": "old-" + n} for n in ("texty", "codey", "gone", "perms")}}
+        self.lock.write_text(json.dumps(self.old_lock), encoding="utf-8")
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
-        for k in ("SKILLS_ROOTS", "SKILLS_REPORT", "SKILLS_BACKUPS"):
+        for k in ("SKILLS_ROOTS", "SKILLS_REPORT", "SKILLS_BACKUPS", "SKILLS_LOCKS"):
             os.environ.pop(k, None)
 
     def fake_update(self, cli):
@@ -93,6 +97,8 @@ class FullRun(unittest.TestCase):
         write(self.root / "brandnew" / "SKILL.md", "---\nname: brandnew\n---\nbody\n")
         write(self.root / "brandnew" / "run.sh", "echo hi\n")
         write(self.root / "plain" / "SKILL.md", "---\nname: plain\n---\nbody\n")
+        skills = {n: {"commit": "new-" + n} for n in ("texty", "codey", "perms", "brandnew", "plain")}
+        self.lock.write_text(json.dumps({"version": 3, "skills": skills}), encoding="utf-8")
         return 0, "simulated"
 
     def test_full_scenario(self):
@@ -107,6 +113,27 @@ class FullRun(unittest.TestCase):
         report = (self.tmp / "report.md").read_text(encoding="utf-8")
         for expected in ("codey: scripts/evil.py", "perms:", "gone", "brandnew", "plain", "new instructions"):
             self.assertIn(expected, report)
+
+    def test_lock_matches_disk_after_rollback(self):
+        su.main([], update=self.fake_update)
+        skills = json.loads(self.lock.read_text(encoding="utf-8"))["skills"]
+        self.assertEqual(skills["texty"]["commit"], "new-texty")   # kept update
+        self.assertEqual(skills["plain"]["commit"], "new-plain")   # new text-only skill
+        for name in ("codey", "perms", "gone"):                    # rolled back or restored
+            self.assertEqual(skills[name]["commit"], "old-" + name)
+        self.assertNotIn("brandnew", skills)                       # removed new skill
+
+    def test_lock_created_during_update(self):
+        self.lock.unlink()
+        su.main([], update=self.fake_update)
+        skills = json.loads(self.lock.read_text(encoding="utf-8"))["skills"]
+        self.assertEqual(sorted(skills), ["plain", "texty"])  # reverted skills had no entry before
+
+    def test_invalid_lock_stops_before_update(self):
+        self.lock.write_text("not json", encoding="utf-8")
+        called = []
+        code = su.main([], update=lambda cli: called.append(cli) or (0, ""))
+        self.assertEqual((code, called), (1, []))
 
     def test_dry_run_changes_nothing(self):
         before = su.fingerprints(self.root)

@@ -51,6 +51,7 @@ Requirements: Python 3.8+ (standard library only) and Node.js for `npx`. Works o
 | `SKILLS_BACKUPS` | `~/.claude/skills-backups` |
 | `SKILLS_KEEP_BACKUPS` | `3` |
 | `SKILLS_CLI_VERSION` | `1.10.0` (pinned on purpose) |
+| `SKILLS_LOCKS` | `~/.agents/.skill-lock.json`: rolled-back skills get their old lock entry back, so a later `npx skills update <name>` really installs the reviewed version |
 
 ## Limits
 

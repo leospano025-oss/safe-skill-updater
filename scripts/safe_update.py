@@ -15,7 +15,7 @@
 Known limit: `npx` runs the skills CLI before the comparison, so its version is pinned.
 Requires Python 3.8+ and Node.js (npx). Standard library only.
 """
-import argparse, datetime, difflib, hashlib, os, shutil, stat, subprocess, sys, traceback
+import argparse, datetime, difflib, hashlib, json, os, shutil, stat, subprocess, sys, tempfile, traceback
 from pathlib import Path
 
 HOME = Path.home()
@@ -34,7 +34,52 @@ def config():
         "backups": Path(os.environ.get("SKILLS_BACKUPS", HOME / ".claude" / "skills-backups")),
         "cli": "skills@" + os.environ.get("SKILLS_CLI_VERSION", "1.10.0"),
         "keep": max(1, int(os.environ.get("SKILLS_KEEP_BACKUPS", "3"))),
+        "locks": [Path(p) for p in os.environ.get("SKILLS_LOCKS", "").split(os.pathsep) if p]
+                 or [HOME / ".agents" / ".skill-lock.json"],
     }
+
+
+def read_lock(path: Path):
+    """The parsed lock file; an empty lock if it does not exist; raises ValueError if it is not valid."""
+    if not path.exists():
+        return {"skills": {}}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not (isinstance(data, dict) and isinstance(data.get("skills"), dict)):
+        raise ValueError(f"{path} is not a skills lock file")
+    return data
+
+
+def sync_locks(locks_before: dict, reverted, kept):
+    """Make the lock files match what is really on disk after a rollback.
+
+    The CLI records the new version in the lock even when we restore the old files,
+    so a later `npx skills update <name>` would think the skill is current and do nothing.
+    Every reverted skill (rolled back, restored or removed) gets its old entry back, or loses
+    it if it had none. A name kept updated in another root is left alone.
+    """
+    errors = []
+    for path, old in locks_before.items():
+        try:
+            if not path.exists():
+                continue
+            now = read_lock(path)
+            changed = False
+            for name in set(reverted) - set(kept):
+                entry = old["skills"].get(name)
+                if entry is None and name in now["skills"]:
+                    del now["skills"][name]
+                    changed = True
+                elif entry is not None and now["skills"].get(name) != entry:
+                    now["skills"][name] = entry
+                    changed = True
+            if changed:
+                fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(json.dumps(now, indent=2, ensure_ascii=False) + "\n")
+                os.replace(tmp, path)
+        except (OSError, ValueError) as e:
+            errors.append(f"lock {path} not synced: {e}")
+    return errors
 
 
 def is_link(p: Path) -> bool:
@@ -137,6 +182,7 @@ def main(argv=None, update=run_update) -> int:
     backup = cfg["backups"] / now.strftime("%Y%m%d-%H%M%S-%f")
     sections = {k: [] for k in ("updated", "instructions", "rolled_back", "new", "removed", "restored", "errors")}
     output, code = "", 0
+    locks_before, reverted, kept = {}, [], []
     try:
         # 1. Verified backup
         before = {}
@@ -149,6 +195,11 @@ def main(argv=None, update=run_update) -> int:
                 if fingerprints(dest) != fp:
                     raise RuntimeError(f"backup of {name} does not match; nothing was updated")
                 before[root][name] = (dest, fp)
+        for j, lock in enumerate(cfg["locks"]):
+            locks_before[lock] = read_lock(lock)  # an invalid lock stops the run before updating
+            if lock.exists():
+                (backup / "locks").mkdir(parents=True, exist_ok=True)
+                shutil.copy2(lock, backup / "locks" / f"{j}_{lock.name}")
 
         # 2. Update with a pinned CLI
         if args.dry_run:
@@ -163,6 +214,7 @@ def main(argv=None, update=run_update) -> int:
                 if name not in now_skills:
                     if not args.dry_run:
                         restore(root / name, saved)
+                    reverted.append(name)
                     sections["restored"].append(name)
                     continue
                 skill = now_skills[name]
@@ -175,9 +227,11 @@ def main(argv=None, update=run_update) -> int:
                 if active or fm:
                     if not args.dry_run:
                         restore(skill, saved)
+                    reverted.append(name)
                     reason = ", ".join(active[:5]) + (" + allowed-tools/hooks" if fm else "")
                     sections["rolled_back"].append(f"{name}: {reason}")
                 else:
+                    kept.append(name)
                     sections["updated"].append(f"{name} ({len(changed)} text files)")
                     if "SKILL.md" in changed:
                         sections["instructions"].append(
@@ -192,12 +246,16 @@ def main(argv=None, update=run_update) -> int:
                     shutil.copytree(skill, dest, symlinks=True)
                     if not args.dry_run:
                         remove(skill)
+                    reverted.append(name)
                     sections["removed"].append(f"{name}: {', '.join(active[:5])} (saved in `{dest}`)")
                 else:
+                    kept.append(name)
                     sections["new"].append(f"{name} (text only: read its instructions)")
     except Exception as e:  # the report is written anyway
         sections["errors"].append(f"{e}\n```\n{traceback.format_exc()[-1500:]}\n```")
     finally:
+        if not args.dry_run:  # also after an error, for the skills already reverted
+            sections["errors"] += sync_locks(locks_before, reverted, kept)
         # 4. Backup retention and report
         if cfg["backups"].is_dir():
             for old_backup in sorted(p for p in cfg["backups"].iterdir() if p.is_dir())[:-cfg["keep"]]:
